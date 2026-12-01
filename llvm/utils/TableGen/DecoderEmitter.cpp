@@ -490,8 +490,9 @@ void DecoderEmitter::emitPredicateFunction(
 }
 
 /// Emit a default implementation of a decoder for RegClassByHwModes which do
-/// not have an explicit DecoderMethod set and are referenced by decoded
-/// operands, dispatching over the decoder methods for the member classes.
+/// not have an explicit DecoderMethod set, dispatching over the decoder methods
+/// for the member classes. Only emit the 4-argument (encoded) and/or 2-argument
+/// (bits<0>) overloads that are actually referenced by decoded operands.
 void DecoderEmitter::emitRegClassByHwModeDecoders(
     formatted_raw_ostream &OS) const {
   const CodeGenHwModes &CGH = Target.getHwModes();
@@ -503,32 +504,30 @@ void DecoderEmitter::emitRegClassByHwModeDecoders(
     return;
 
   StringSet<> UsedDecoders;
+  StringSet<> UsedZeroBitDecoders;
   for (const InstructionEncoding &Encoding : Encodings) {
     if (!Encoding.getDecoderMethod().empty())
       continue;
     for (const OperandInfo &Op : Encoding.getOperands()) {
       if (Op.HasNoEncoding || Op.Decoder.empty())
         continue;
-      if (Op.Fields.empty() && (!Op.InitValue || IgnoreFullyDefinedOperands))
-        continue;
-      UsedDecoders.insert(Op.Decoder);
+      if (Op.Fields.empty() && !Op.InitValue) {
+        UsedZeroBitDecoders.insert(Op.Decoder);
+      } else if (!Op.Fields.empty() || !IgnoreFullyDefinedOperands) {
+        UsedDecoders.insert(Op.Decoder);
+      }
     }
   }
 
-  bool EmittedAny = false;
-  for (const Record *ClassByHwMode : RegClassByHwMode) {
-    // Ignore cases that had an explicit DecoderMethod set or are unused.
-    auto [DecoderName, IsDefault] =
-        InstructionEncoding::findOperandDecoderMethod(ClassByHwMode);
-    if (!IsDefault || !UsedDecoders.contains(DecoderName))
-      continue;
-
-    const HwModeSelect &ModeSelect = CGH.getHwModeSelect(ClassByHwMode);
-
-    OS << "static DecodeStatus " << DecoderName
-       << "(MCInst &Inst, unsigned Imm, uint64_t Addr, const MCDisassembler "
-          "*Decoder) {\n"
-       << "  switch "
+  auto EmitDecoder = [&](StringRef Name, const HwModeSelect &ModeSelect,
+                         bool IsZeroBit) {
+    OS << "static DecodeStatus " << Name;
+    if (IsZeroBit)
+      OS << "(MCInst &Inst, const MCDisassembler *Decoder) {\n";
+    else
+      OS << "(MCInst &Inst, unsigned Imm, uint64_t Addr, const MCDisassembler "
+            "*Decoder) {\n";
+    OS << "  switch "
           "(Decoder->getSubtargetInfo().getHwMode(MCSubtargetInfo::HwMode_"
           "RegInfo)) {\n";
     for (auto [ModeID, RegClassRec] : ModeSelect.Items) {
@@ -536,7 +535,8 @@ void DecoderEmitter::emitRegClassByHwModeDecoders(
          << CGH.getModeName(ModeID, /*IncludeDefault=*/true) << '\n'
          << indent(4) << "return "
          << InstructionEncoding::findOperandDecoderMethod(RegClassRec).first
-         << "(Inst, Imm, Addr, Decoder);\n";
+         << (IsZeroBit ? "(Inst, Decoder);\n"
+                       : "(Inst, Imm, Addr, Decoder);\n");
     }
     OS << indent(2) << R"(default:
     llvm_unreachable("no decoder for hwmode");
@@ -544,6 +544,26 @@ void DecoderEmitter::emitRegClassByHwModeDecoders(
 }
 
 )";
+  };
+
+  bool EmittedAny = false;
+  for (const Record *ClassByHwMode : RegClassByHwMode) {
+    // Ignore cases that had an explicit DecoderMethod set.
+    auto [DecoderName, IsDefault] =
+        InstructionEncoding::findOperandDecoderMethod(ClassByHwMode);
+    if (!IsDefault)
+      continue;
+
+    bool EmitValued = UsedDecoders.contains(DecoderName);
+    bool EmitZeroBit = UsedZeroBitDecoders.contains(DecoderName);
+    if (!EmitValued && !EmitZeroBit)
+      continue;
+
+    const HwModeSelect &ModeSelect = CGH.getHwModeSelect(ClassByHwMode);
+    if (EmitValued)
+      EmitDecoder(DecoderName, ModeSelect, /*IsZeroBit=*/false);
+    if (EmitZeroBit)
+      EmitDecoder(DecoderName, ModeSelect, /*IsZeroBit=*/true);
     EmittedAny = true;
   }
 
